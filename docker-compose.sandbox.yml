@@ -1,0 +1,55 @@
+# ==============================================================================
+# Sandbox Compose Override for Isolated GoOrchestrator / DAG Iteration
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml --profile sandbox up -d
+# ==============================================================================
+
+services:
+    # Disable prod scratch container when running in sandbox profile to avoid :8080 conflict
+    orchestrator:
+        profiles: ["prod-only"]
+
+    orchestrator-sandbox:
+        profiles: ["sandbox"]
+        build:
+            context: ./sandbox
+            dockerfile: Dockerfile.sandbox
+            args:
+                SANDBOX_UID: ${SANDBOX_UID:-1000}
+                SANDBOX_GID: ${SANDBOX_GID:-1000}
+        image: go-orchestrator-sandbox:latest
+        container_name: go-orchestrator-sandbox
+        restart: unless-stopped
+        cap_drop:
+            - ALL
+        security_opt:
+            - no-new-privileges:true
+        ports:
+            - "${ORCHESTRATOR_PORT:-8080}:8080"
+        volumes:
+            - ${SANDBOX_WORKTREE:-../orchestrator-sandbox}:/workspace:rw
+            - ${DATA_ROOT:-./data}/sandbox_data:/data:rw
+            - sandbox-go-cache:/home/sandbox/.cache/go-build
+            - sandbox-go-mod:/go/pkg/mod
+        environment:
+            - LRM_URL=http://code-assistant:8000
+            - WORKER_URL=http://onnx-worker:8000
+            - EMBED_URL=http://llama-embed:8080
+            - RERANK_URL=http://llama-rerank:8080
+            - QDRANT_URL=http://qdrant:6333
+        depends_on:
+            - code-assistant
+            - onnx-worker
+            - qdrant
+            - llama-embed
+            - llama-rerank
+
+volumes:
+    sandbox-go-cache:
+    sandbox-go-mod:
+
+networks:
+    default:
+        ipam:
+            config:
+                - subnet: ${SANDBOX_SUBNET:-172.30.0.0/24}

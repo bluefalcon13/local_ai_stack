@@ -1,0 +1,32 @@
+FROM golang:1.26
+
+ARG SANDBOX_UID=1000
+ARG SANDBOX_GID=1000
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    jq \
+    python3 \
+    procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root sandbox user matching host UID/GID for clean worktree permissions
+RUN groupadd -g "${SANDBOX_GID}" sandbox 2>/dev/null || true \
+    && useradd -m -u "${SANDBOX_UID}" -g "${SANDBOX_GID}" -s /bin/bash sandbox
+
+RUN mkdir -p /workspace /data /go/pkg/mod /home/sandbox/.cache/go-build \
+    && chown -R "${SANDBOX_UID}:${SANDBOX_GID}" /workspace /data /go /home/sandbox
+
+COPY entrypoint.sh /usr/local/bin/sandbox-entrypoint
+COPY reload-orchestrator.sh /usr/local/bin/reload-orchestrator
+COPY dag_harness.py /usr/local/bin/dag-harness
+RUN chmod +x /usr/local/bin/sandbox-entrypoint /usr/local/bin/reload-orchestrator /usr/local/bin/dag-harness
+
+USER sandbox
+WORKDIR /workspace
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/sandbox-entrypoint"]

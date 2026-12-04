@@ -1,0 +1,23 @@
+FROM archlinux:latest
+
+RUN pacman -Syu --noconfirm \
+    sudo \
+    git \
+    docker \
+    docker-compose \
+    iptables-nft \
+    util-linux \
+    && pacman -Scc --noconfirm
+
+# Simulate a normal host user with sudo privileges
+RUN useradd -m -G wheel -s /bin/bash tester \
+    && echo "%wheel ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/wheel \
+    && chmod 0440 /etc/sudoers.d/wheel
+
+# Simulate host video/render groups if not already present
+RUN getent group video >/dev/null || groupadd -g 983 video \
+    && getent group render >/dev/null || groupadd -g 987 render
+
+WORKDIR /workdir
+RUN chown tester:tester /workdir
+USER tester

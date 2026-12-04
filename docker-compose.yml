@@ -91,7 +91,7 @@ services:
         ports:
             - "${ORCHESTRATOR_PORT:-8080}:8080"
         volumes:
-            - ./data:/data
+            - ${DATA_ROOT:-./data}:/data
         command:
             - "-port"
             - "8080"
@@ -122,8 +122,8 @@ services:
             - "${QDRANT_PORT:-6333}:6333"
             - "6334:6334"
         volumes:
-            - ./data/qdrant_storage:/qdrant/storage:z
-            - ./data/qdrant_snapshots:/qdrant/snapshots:z
+            - ${DATA_ROOT:-./data}/qdrant_storage:/qdrant/storage:z
+            - ${DATA_ROOT:-./data}/qdrant_snapshots:/qdrant/snapshots:z
         environment:
             - QDRANT__SERVICE__ENABLE_STATIC_CONTENT=true
 
