@@ -1,4 +1,4 @@
-FROM golang:1.26
+FROM golang:1.27.4
 
 ARG SANDBOX_UID=1000
 ARG SANDBOX_GID=1000
@@ -8,23 +8,37 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
     jq \
-    python3 \
     procps \
+    ripgrep \
     && rm -rf /var/lib/apt/lists/*
+
+# Install gopls (provides both LSP and `gopls mcp` server) into /usr/local/bin
+RUN GOBIN=/usr/local/bin go install golang.org/x/tools/gopls@latest \
+    && rm -rf /root/.cache/go-build /go/pkg/mod/*
+
+# Build Go dag-harness binary into /usr/local/bin/dag-harness
+COPY dag_harness/ /tmp/dag_harness_src/
+RUN cd /tmp/dag_harness_src \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /usr/local/bin/dag-harness . \
+    && rm -rf /tmp/dag_harness_src /root/.cache/go-build
 
 # Create non-root sandbox user matching host UID/GID for clean worktree permissions
 RUN groupadd -g "${SANDBOX_GID}" sandbox 2>/dev/null || true \
     && useradd -m -u "${SANDBOX_UID}" -g "${SANDBOX_GID}" -s /bin/bash sandbox
 
-RUN mkdir -p /workspace /data /go/pkg/mod /home/sandbox/.cache/go-build \
+RUN mkdir -p /workspace /data /go/pkg/mod /home/sandbox/.cache/go-build /home/sandbox/.gemini/antigravity-cli \
     && chown -R "${SANDBOX_UID}:${SANDBOX_GID}" /workspace /data /go /home/sandbox
 
 COPY entrypoint.sh /usr/local/bin/sandbox-entrypoint
 COPY reload-orchestrator.sh /usr/local/bin/reload-orchestrator
-COPY dag_harness.py /usr/local/bin/dag-harness
-RUN chmod +x /usr/local/bin/sandbox-entrypoint /usr/local/bin/reload-orchestrator /usr/local/bin/dag-harness
+RUN chmod +x /usr/local/bin/sandbox-entrypoint /usr/local/bin/reload-orchestrator
 
 USER sandbox
+ENV PATH="/home/sandbox/.local/bin:${PATH}"
+
+# Install Antigravity CLI (agy) into /home/sandbox/.local/bin
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
+
 WORKDIR /workspace
 
 EXPOSE 8080

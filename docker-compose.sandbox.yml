@@ -29,8 +29,10 @@ services:
         volumes:
             - ${SANDBOX_WORKTREE:-../orchestrator-sandbox}:/workspace:rw
             - ${DATA_ROOT:-./data}/sandbox_data:/data:rw
+            - ./docs:/opt/sandbox/docs:ro
             - sandbox-go-cache:/home/sandbox/.cache/go-build
             - sandbox-go-mod:/go/pkg/mod
+            - sandbox-agy-cli:/home/sandbox/.gemini/antigravity-cli
         environment:
             - LRM_URL=http://code-assistant:8000
             - WORKER_URL=http://onnx-worker:8000
@@ -47,6 +49,7 @@ services:
 volumes:
     sandbox-go-cache:
     sandbox-go-mod:
+    sandbox-agy-cli:
 
 networks:
     default:

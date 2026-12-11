@@ -69,3 +69,52 @@
        - Pair them with explicit affordance hints: `rag:///game-log-9f82a -> query with mcp_rag_query(source="rag:///game-log-9f82a")`.
        - `proxy.go` must transparently normalize/strip schemes on incoming tool calls (e.g. stripping `local:///` to bare paths for `read_files`, or stripping `virtual:///` to bare `blob_id`).
 
+---
+
+### 6. Staggered Hierarchical Planning & 2-Stage Worker Readiness Contract
+- **Why:** Asking a 26B model to emit the entire `Epics -> Stories -> Tasks -> AcceptanceCriteria` tree in one giant JSON payload causes nested-schema hallucinations (e.g. `{"epics":[{"epics":...}]}`), and missing preconditions (`go.mod` module path, parent interfaces) cause Workers to burn 3× code-gen + Reviewer retries guessing.
+- **Staggered Planning Pipeline (2 LLM Hops per Active Epic — Granular Scope, Zero Ping-Pong):**
+  1. **Planner (`1 call`):** Defines `ProjectContract` (typed struct on `PlanNode`: `go.mod` module path, package layout, standards) + **Vertical-Slice Epics** (each Epic delivers a runnable, testable increment—never horizontal layers).
+  2. **Tech Lead (`1 call per active Epic`) + Deterministic Go Gates:** Tech Lead emits Stories + atomic 5-Minute MR Tasks for the active Epic only; Go's deterministic gates (`ValidatePlanSpec`, atomicity check, contract check) validate it immediately instead of another 26B approval hop.
+- **Single-Pass "Emit-or-Reject" Worker Contract + 0ms Syntax Gate:**
+  1. **0ms Go Pre-Flight:** Deterministically verify `ProjectContract.ModulePath`, upstream artifacts, `TargetFiles`, and `AcceptanceCriteria` are populated before dispatching.
+  2. **Single-Pass Emit-or-Reject:** Worker returns either `{"status": "ok", "files": [...]}` or a fast ~30-token `{"status": "blocked", "missing_preconditions": [...]}` (bounces straight to Tech Lead/PM without touching the 26B Reviewer or doubling happy-path round-trips).
+  3. **0ms `go/parser.ParseFile` + Placeholder-Import Gate:** Run `go/parser.ParseFile` and check for placeholder imports (`your_project`, `your-module`, corrupted tokens) in Go *before* invoking the 26B Reviewer—retrying syntax/truncation defects directly on the fast Worker (`desktop-9070xt`) with zero iGPU Reviewer latency.
+
+---
+
+### 7. Smart Surge-Worker Routing & 1-Epic Lookahead Pipelining
+- **Escalation-Aware + Weighted Worker Routing (`engine/worker_router.go`):**
+  - **Attempts 1–2:** Prefer `"remote"` surge workers (or sort by explicit `Weight` float, e.g. `gpu-local: 1.0`, `9070xt: 2.0+`, defaulting to `1.0` so older clients stay compatible) rather than alphabetical ID tie-breaking; spill over to `gpu-local` (26B) if remote slots are saturated or offline.
+  - **Attempt 3+:** Automatically pin to `gpu-local` (26B) so the larger reasoning model rescues tasks that tripped twice on the smaller surge worker.
+- **1-Epic Lookahead Pipelining (Speculative Draft + Fast Delta Reconcile):**
+  - While `desktop-9070xt` executes Epic $N$'s tasks, `gpu-local`'s planning lane speculatively pre-decomposes Epic $N+1$ in parallel.
+  - **Guardrail 1 — 0ms `go/ast` Export-Diff Skip:** Extract Epic $N$'s exported Go symbols/files via `go/ast` (<1ms). If Epic $N$ matches `ProjectContract` with zero drift, skip the LLM delta pass completely (0 tokens, 0s); only run LLM delta reconcile when actual symbols/files diverged.
+  - **Guardrail 2 — Reviewer Priority:** Gate speculative Lookahead behind a low-priority lane (or idle Reviewer queue) so Epic $N+1$ prefill never slows down Epic $N$'s active reviews.
+
+---
+
+### 8. Post-Eval Hardening (Materialized Build/Test Validity & Plan Completeness)
+*(Captured from `/tmp/eval_monolith` & `/tmp/eval_small` materialized artifact evaluation)*
+1. **Reject Truncated / Malformed Plan JSON Instead of Silently Slicing (`llm/schema.go` `ParsePlanSpec`):**
+   - After `ExtractJSON`, inspect any trailing non-whitespace remainder; if it contains JSON structure/plan keys (`"epics"`, `"stories"`, `"tasks"`, `"id"`), return a parse error so the Planner fixes the JSON instead of executing a truncated 25%-scope plan.
+2. **Cumulative Package-Level `go vet` / `go test` Gate (`tasks/go_syntax_gate.go` + `engine/orchestrator.go`):**
+   - Single-file `go/parser.ParseFile` misses cross-file redeclarations and signature mismatches (e.g., `Limiter redeclared` across `interface.go` and `memory.go`).
+   - Materialize completed artifacts + current task artifacts into a scratch temp dir (with `go.mod`) and run `go vet ./...` before Reviewer (and `go test ./...` at plan completion). *(Note: guard external third-party imports / `GOPROXY` so scratch checks don't stall on uncached network downloads.)*
+3. **Auto-Seed `go.mod` for Go Plans (`engine/orchestrator.go` / `agent/tools.go`):**
+   - If a plan produces `.go` artifacts and no task emitted `go.mod`, deterministically synthesize `go.mod` from `ProjectContract.ModulePath` so materialized output is immediately runnable.
+4. **Same-Package Symbol Sharing & "No Redeclaration" Worker Rule (`engine/orchestrator.go` + `tasks/codegen.go`):**
+   - Automatically pass existing same-package artifacts (and their 0ms `ExtractGoExports` symbol list) to any `code_gen` task targeting the same directory, with an explicit rule: *"Do NOT redeclare already-defined package symbols; match their exact signatures."*
+5. **Nudge `draft_plan` MCP Schema to Actually Use Staggered Epic Stubs (`agent/mcp.go`):**
+   - Update `strix_orchestrator_draft_plan`'s MCP description to instruct the Planner to populate tasks *only* for Epic 1 and emit Epics $2..N$ as lightweight `{"id", "title", "description"}` stubs so the engine pipelines them via 1-Epic Lookahead instead of risking bracket drift on a giant Turn-1 JSON call.
+
+---
+
+### 9. NPU Front-Desk Intake + Background Engine Split (FLM / XDNA 2)
+- **Goal:** Offload interactive user chat completely off the 8060S iGPU (`code-assistant:8000`) so Gemma 4 26B acts purely as the DAG/Planner/Reviewer/Escalation engine behind the curtain.
+- **Role Split:**
+  - **XDNA 2 NPU (FastFlowLM / FLM running 7B–8B dense or `Qwen3-30B-A3B` MoE):** Serves as the **Front-Desk Intake / Conversational PM** (~45–70 tok/s, zero iGPU contention). Interviews the user to lock down **Task / Condition / Standards** + `ProjectContract` (using read-only `rag_search` / repo context so paths are grounded), then submits the clean structured objective to `go-orchestrator`.
+  - **Secondary NPU Roles:** Narrow fixed-shape workloads (rolling `gateway/proxy.go` compaction, always-on `Game.log` anomaly triage before escalating to `go-orchestrator`).
+  - **8060S iGPU (`:8000`) + Desktop 9070 XT (`:8010`):** 100% dedicated to Planning, Tech Lead decomposition, Workers, Reviewing, and Attempt-3 escalations.
+- **Implementation Path:** `orchestrator/main.go` already separates interactive `lrmModel` (`rootAgent`) from `engine`/`WorkerRouter`, allowing a clean endpoint split when upgrading the NPU container from ONNX 1.5B autocomplete to FLM.
+
